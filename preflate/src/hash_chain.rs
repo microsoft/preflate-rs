@@ -127,6 +127,13 @@ impl HashTable {
 
 /// Implements a chained hash table that is used to find matches in the input stream
 pub trait HashChain {
+    fn offset_head(&self, _input: &PreflateInput, _offset: u32, _lazy: bool) -> u32 {
+        0
+    }
+    fn offset_prev(&self, _input: &PreflateInput, _pos: u32, _lazy: bool) -> u32 {
+        0
+    }
+
     fn get_num_hash_bytes() -> usize;
 
     /// Fewest remaining bytes at which `iterate` can still look for matches. Normally the hash
@@ -174,6 +181,35 @@ impl<H: HashImplementation> HashChainDefault<H> {
 }
 
 impl<H: HashImplementation> HashChain for HashChainDefault<H> {
+    fn offset_head(&self, input: &PreflateInput, offset: u32, lazy: bool) -> u32 {
+        let h = self.hash.get_hash(input.cur_chars(offset as i32));
+        if lazy && h == self.hash.get_hash(input.cur_chars(0)) {
+            return input.pos();
+        }
+        let p = self.hash_table.get_head(h);
+        if p.is_valid() {
+            (i32::from(p.pos) + self.total_shift).max(0) as u32
+        } else {
+            0
+        }
+    }
+
+    fn offset_prev(&self, input: &PreflateInput, pos: u32, lazy: bool) -> u32 {
+        if lazy && pos == input.pos() {
+            return self.offset_head(input, 0, false);
+        }
+        let internal = i64::from(pos) - i64::from(self.total_shift);
+        if !(1..65536).contains(&internal) {
+            return 0;
+        }
+        let p = self.hash_table.prev[internal as usize];
+        if p.is_valid() {
+            (i32::from(p.pos) + self.total_shift).max(0) as u32
+        } else {
+            0
+        }
+    }
+
     #[inline]
     fn iterate<'a, const OFFSET: u32>(
         &'a self,

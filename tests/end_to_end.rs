@@ -396,7 +396,7 @@ fn compression_benchmark_overhead_size() {
                 Ok(1804),
                 Ok(50),
                 Ok(28),
-                Err(ExitCode::NoCompressionCandidates),
+                Ok(33), // zlib-ng level 9: explicit offset-search predictor
             ],
         },
         BenchmarkResult {
@@ -531,4 +531,86 @@ fn compression_benchmark_overhead_size() {
             i.name
         );
     }
+}
+
+#[test]
+fn zlib_ng_offset_search_survives_chunk_boundaries() {
+    use preflate_rs::{PreflateStreamProcessor, RecreateStreamProcessor};
+    // Put the known offset-chain evidence in the first chunk, then append
+    // enough data to require dictionary-preserving continuation chunks.
+    let (_, fixture) = preflate_whole_deflate_stream(
+        include_bytes!("../preflate/tests/data/zlib_ng_offset.deflate"),
+        &PreflateConfig::default(),
+    )
+    .unwrap();
+    let mut input = fixture.text().to_vec();
+    input.extend(read_file("sample1.bin"));
+    let wrapped = libngzsys_compress(&input, 9);
+    let raw = &wrapped[2..wrapped.len() - 4];
+    let config = PreflateConfig {
+        plain_text_limit: 128 * 1024,
+        ..Default::default()
+    };
+    let mut encoder = PreflateStreamProcessor::new(&config);
+    let mut decoder = RecreateStreamProcessor::new();
+    let mut pos = 0;
+    let mut chunks = 0;
+    let mut recreated = Vec::new();
+    while !encoder.is_done() {
+        let result = encoder.decompress(&raw[pos..]).unwrap();
+        if chunks == 0 {
+            assert_eq!(result.corrections[0], 0x82);
+        }
+        pos += result.compressed_size;
+        let (bytes, _) = decoder
+            .recompress(
+                &mut std::io::Cursor::new(encoder.plain_text().text()),
+                &result.corrections,
+            )
+            .unwrap();
+        recreated.extend(bytes);
+        encoder.shrink_to_dictionary();
+        chunks += 1;
+    }
+    assert!(chunks > 1);
+    assert_eq!(pos, raw.len());
+    assert_eq!(recreated, raw);
+}
+
+#[test]
+fn late_offset_evidence_retains_legacy_mode_and_roundtrips() {
+    use preflate_rs::{PreflateStreamProcessor, RecreateStreamProcessor};
+    let input = read_file("sample1.bin");
+    let wrapped = libngzsys_compress(&input, 9);
+    let raw = &wrapped[2..wrapped.len() - 4];
+    let (whole, _) = preflate_whole_deflate_stream(raw, &PreflateConfig::default()).unwrap();
+    assert_eq!(whole.corrections[0], 0x82);
+    let config = PreflateConfig {
+        plain_text_limit: 128 * 1024,
+        ..Default::default()
+    };
+    let mut encoder = PreflateStreamProcessor::new(&config);
+    let mut decoder = RecreateStreamProcessor::new();
+    let mut pos = 0;
+    let mut chunks = 0;
+    let mut recreated = Vec::new();
+    while !encoder.is_done() {
+        let result = encoder.decompress(&raw[pos..]).unwrap();
+        if chunks == 0 {
+            assert_eq!(result.corrections[0], 0x81);
+        }
+        pos += result.compressed_size;
+        let (bytes, _) = decoder
+            .recompress(
+                &mut std::io::Cursor::new(encoder.plain_text().text()),
+                &result.corrections,
+            )
+            .unwrap();
+        recreated.extend(bytes);
+        encoder.shrink_to_dictionary();
+        chunks += 1;
+    }
+    assert!(chunks > 1);
+    assert_eq!(pos, raw.len());
+    assert_eq!(recreated, raw);
 }

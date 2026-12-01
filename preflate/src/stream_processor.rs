@@ -6,6 +6,8 @@
 
 //! Responsible for performing preflate and recreation on a chunk by chunk basis
 
+#[cfg(test)]
+use crate::estimator::preflate_parameter_estimator::estimate_preflate_parameters;
 use std::io::{BufRead, Cursor};
 
 use crate::cabac::vp8::{VP8Reader, VP8Writer};
@@ -21,7 +23,7 @@ use crate::{
         deflate_writer::DeflateWriter,
     },
     estimator::preflate_parameter_estimator::{
-        TokenPredictorParameters, estimate_preflate_parameters,
+        TokenPredictorParameters, estimate_preflate_parameters_with_mode,
     },
     preflate_error::{AddContext, ExitCode, PreflateError},
     preflate_input::{PlainText, PreflateInput},
@@ -35,6 +37,9 @@ use crate::{
 /// The high bit is set because unversioned blobs from 0.7 and earlier start with a small bitcode
 /// byte (0x00 or 0x01 in practice), so they are rejected here instead of being misinterpreted.
 pub(crate) const RECONSTRUCTION_DATA_VERSION: u8 = 0x81;
+// Same payload schema, explicitly different prediction semantics. Old readers
+// reject this version; new readers retain the exact 0x81 prediction behavior.
+const OFFSET_SEARCH_VERSION: u8 = 0x82;
 
 /// the data required to reconstruct the deflate stream exactly the way that it was
 #[derive(Encode, Decode)]
@@ -50,9 +55,17 @@ impl ReconstructionData {
         data
     }
 
+    fn write_with_mode(&self, offset_search: bool) -> Vec<u8> {
+        let mut data = self.write();
+        if offset_search {
+            data[0] = OFFSET_SEARCH_VERSION;
+        }
+        data
+    }
+
     pub fn read(data: &[u8]) -> Result<Self> {
         let result: Self = match data.split_first() {
-            Some((&RECONSTRUCTION_DATA_VERSION, payload)) => {
+            Some((&RECONSTRUCTION_DATA_VERSION, payload)) | Some((&OFFSET_SEARCH_VERSION, payload)) => {
                 bitcode::decode(payload).map_err(|e| {
                     PreflateError::new(
                         ExitCode::InvalidCompressedWrapper,
@@ -63,7 +76,7 @@ impl ReconstructionData {
             Some((&version, _)) => Err(PreflateError::new(
                 ExitCode::InvalidCompressedWrapper,
                 format!(
-                    "unsupported corrections version {version:#04x}, expected {RECONSTRUCTION_DATA_VERSION:#04x}"
+                    "unsupported corrections version {version:#04x}, expected {RECONSTRUCTION_DATA_VERSION:#04x} or {OFFSET_SEARCH_VERSION:#04x}"
                 )
                 .as_str(),
             )),
@@ -73,6 +86,35 @@ impl ReconstructionData {
             )),
         }?;
         result.parameters.validate()?;
+        if data[0] == OFFSET_SEARCH_VERSION {
+            use crate::estimator::{
+                add_policy_estimator::DictionaryAddPolicy, preflate_parse_config::MatchingType,
+            };
+            let p = &result.parameters;
+            if p.hash_algorithm
+                != (crate::HashAlgorithm::Zlib {
+                    hash_mask: 32767,
+                    hash_shift: 5,
+                })
+                || p.add_policy != DictionaryAddPolicy::AddAll
+                || p.matching_type
+                    != (MatchingType::Lazy {
+                        good_length: 32,
+                        max_lazy: 258,
+                    })
+                || p.window_bits < 9
+                || p.max_chain != 4096
+                || p.min_len != 3
+                || !(3..=258).contains(&p.nice_length)
+                || p.strategy
+                    != crate::estimator::preflate_parameter_estimator::PreflateStrategy::Default
+            {
+                return Err(PreflateError::new(
+                    ExitCode::InvalidPredictionData,
+                    "Invalid offset-search parameters",
+                ));
+            }
+        }
         Ok(result)
     }
 }
@@ -198,10 +240,11 @@ impl PreflateStreamProcessor {
         let contents = self.parser.parse_with_effort(compressed_data, effort)?;
 
         if self.predictor.is_none() {
-            // Up to six hash-table candidates traverse the plaintext in the estimator.
+            // Seven hash-table candidates, plus at most one interior-hash probe
+            // per plaintext byte for the offset-chain candidate.
             charge_effort(
                 effort,
-                (self.parser.plain_text().len() as u64).saturating_mul(6),
+                (self.parser.plain_text().len() as u64).saturating_mul(8),
             )?;
         }
 
@@ -218,7 +261,13 @@ impl PreflateStreamProcessor {
             // have the full plaintext yet.
             predictor.add_missing_previous_hash(&input);
 
-            predict_blocks(&contents.blocks, predictor, &mut cabac_encoder, &mut input)?;
+            predict_blocks_with_effort(
+                &contents.blocks,
+                predictor,
+                &mut cabac_encoder,
+                &mut input,
+                effort,
+            )?;
 
             cabac_encoder.finish();
             if cabac_encoded.len() > self.correction_limit {
@@ -261,8 +310,9 @@ impl PreflateStreamProcessor {
                 blocks: contents.blocks,
             })
         } else {
-            let params =
-                estimate_preflate_parameters(&contents, &self.parser.plain_text()).context()?;
+            let (params, offset_search) =
+                estimate_preflate_parameters_with_mode(&contents, &self.parser.plain_text())
+                    .context()?;
 
             if params.max_chain > self.max_chain_length {
                 return Err(PreflateError::new(
@@ -277,13 +327,14 @@ impl PreflateStreamProcessor {
             charge_prediction_effort(effort, &contents.blocks, params.max_chain)?;
             let mut input = PreflateInput::new(&self.parser.plain_text());
 
-            let mut token_predictor = TokenPredictor::new(&params);
+            let mut token_predictor = TokenPredictor::new_with_mode(&params, offset_search);
 
-            predict_blocks(
+            predict_blocks_with_effort(
                 &contents.blocks,
                 &mut token_predictor,
                 &mut cabac_encoder,
                 &mut input,
+                effort,
             )?;
 
             cabac_encoder.finish();
@@ -298,7 +349,7 @@ impl PreflateStreamProcessor {
                 parameters: params,
                 corrections: cabac_encoded,
             }
-            .write();
+            .write_with_mode(offset_search);
             if reconstruction_data.len() > self.correction_limit {
                 return Err(PreflateError::new(
                     ExitCode::InvalidPredictionData,
@@ -446,7 +497,10 @@ impl RecreateStreamProcessor {
                 ));
             }
 
-            let mut predictor = TokenPredictor::new(&r.parameters);
+            let mut predictor = TokenPredictor::new_with_mode(
+                &r.parameters,
+                corrections[0] == OFFSET_SEARCH_VERSION,
+            );
 
             let mut cabac_decoder =
                 PredictionDecoderCabac::new(VP8Reader::new(Cursor::new(r.corrections))?)?;
@@ -499,6 +553,22 @@ fn encode_mispredictions(
     predict_blocks(&deflate.blocks, &mut token_predictor, encoder, &mut input)?;
 
     Ok(())
+}
+
+fn predict_blocks_with_effort(
+    blocks: &[DeflateTokenBlock],
+    predictor: &mut TokenPredictor,
+    codec: &mut impl PredictionEncoder,
+    input: &mut PreflateInput,
+    effort: &mut Option<u64>,
+) -> Result<()> {
+    if !predictor.uses_offset_search() {
+        return predict_blocks(blocks, predictor, codec, input);
+    }
+    predictor.set_auxiliary_effort(*effort);
+    let result = predict_blocks(blocks, predictor, codec, input);
+    *effort = predictor.auxiliary_effort_remaining();
+    result
 }
 
 fn predict_blocks(
@@ -693,7 +763,7 @@ fn reconstruction_data_version() {
     // blobs written before the version byte existed are plain bitcode
     let unversioned = bitcode::encode(&parsed);
     let mut wrong_version = r.corrections.clone();
-    wrong_version[0] = RECONSTRUCTION_DATA_VERSION + 1;
+    wrong_version[0] = 0xff;
 
     for bad in [&unversioned[..], &wrong_version[..], &[]] {
         let e = recreate_whole_deflate_stream(plain_text.text(), bad).unwrap_err();
@@ -1584,6 +1654,200 @@ mod tests {
                 recreate_whole_deflate_stream(&[], &encoded[..length]).is_err(),
                 "accepted first-chunk corrections truncated to {length} bytes"
             );
+        }
+    }
+}
+
+#[test]
+fn zlib_ng_offset_chain_roundtrip_preserves_search_limit() {
+    let original = include_bytes!("../tests/data/zlib_ng_offset.deflate");
+    let (result, plain) =
+        preflate_whole_deflate_stream(original, &PreflateConfig::default()).unwrap();
+    assert_eq!(plain.len(), 17480);
+    assert_eq!(result.parameters.unwrap().max_chain, 4096);
+    assert_eq!(result.corrections.len(), 33);
+    assert_eq!(result.corrections[0], OFFSET_SEARCH_VERSION);
+    let recreated = recreate_whole_deflate_stream(plain.text(), &result.corrections).unwrap();
+    assert_eq!(recreated, original);
+    let config = PreflateConfig {
+        max_chain_length: 4095,
+        ..PreflateConfig::default()
+    };
+    assert_eq!(
+        preflate_whole_deflate_stream(original, &config)
+            .err()
+            .unwrap()
+            .exit_code(),
+        ExitCode::NoCompressionCandidates
+    );
+}
+
+#[test]
+fn legacy_offset_fixture_corrections_still_decode() {
+    let raw = include_bytes!("../tests/data/zlib_ng_offset.deflate");
+    let legacy = include_bytes!("../tests/data/zlib_ng_offset.legacy.corrections");
+    assert_eq!(legacy[0], RECONSTRUCTION_DATA_VERSION);
+    let (_, plain) = crate::deflate::deflate_reader::parse_deflate_whole(raw).unwrap();
+    assert_eq!(
+        recreate_whole_deflate_stream(plain.text(), legacy).unwrap(),
+        raw
+    );
+}
+
+#[test]
+fn offset_search_version_rejects_incompatible_parameters() {
+    let legacy = include_bytes!("../tests/data/zlib_ng_offset.legacy.corrections");
+    let mut data = ReconstructionData::read(legacy).unwrap();
+    data.parameters.hash_algorithm = crate::HashAlgorithm::None;
+    assert_eq!(
+        ReconstructionData::read(&data.write_with_mode(true))
+            .err()
+            .unwrap()
+            .exit_code(),
+        ExitCode::InvalidPredictionData
+    );
+}
+
+#[test]
+fn sparse_policy_fallback_roundtrips_with_existing_limits() {
+    for raw in [
+        &include_bytes!("../tests/data/zlib_ng_sparse_0.deflate")[..],
+        &include_bytes!("../tests/data/zlib_ng_sparse_1.deflate")[..],
+    ] {
+        let (result, plain) =
+            preflate_whole_deflate_stream(raw, &PreflateConfig::default()).unwrap();
+        assert_eq!(result.corrections[0], OFFSET_SEARCH_VERSION);
+        assert_eq!(result.corrections.len(), 33);
+        assert_eq!(
+            recreate_whole_deflate_stream(plain.text(), &result.corrections).unwrap(),
+            raw
+        );
+        let limited = PreflateConfig {
+            max_chain_length: 4095,
+            ..Default::default()
+        };
+        assert_eq!(
+            preflate_whole_deflate_stream(raw, &limited)
+                .err()
+                .unwrap()
+                .exit_code(),
+            ExitCode::NoCompressionCandidates
+        );
+    }
+}
+
+#[test]
+fn offset_auxiliary_probes_are_charged_and_stop_before_overspending() {
+    use crate::deflate::deflate_reader::parse_deflate_whole;
+    let (contents, plain) =
+        parse_deflate_whole(include_bytes!("../tests/data/zlib_ng_offset.deflate")).unwrap();
+    let (params, mode) = estimate_preflate_parameters_with_mode(&contents, &plain).unwrap();
+    assert!(mode);
+    let run = |mut effort| {
+        let mut bytes = Vec::new();
+        let mut codec = PredictionEncoderCabac::new(VP8Writer::new(&mut bytes).unwrap());
+        let mut predictor = TokenPredictor::new_with_mode(&params, mode);
+        let mut input = PreflateInput::new(&plain);
+        let result = predict_blocks_with_effort(
+            &contents.blocks,
+            &mut predictor,
+            &mut codec,
+            &mut input,
+            &mut effort,
+        );
+        if result.is_ok() {
+            codec.finish();
+        }
+        drop(codec);
+        (result, effort, bytes)
+    };
+    let (unlimited, _, expected) = run(None);
+    unlimited.unwrap();
+    let (measured, remaining, bytes) = run(Some(1_000_000));
+    measured.unwrap();
+    let used = 1_000_000 - remaining.unwrap();
+    assert!(used > 100); // includes real lazy/interior searches, not just a marker
+    assert_eq!(bytes, expected);
+    let (exact, remaining, bytes) = run(Some(used));
+    exact.unwrap();
+    assert_eq!(remaining, Some(0));
+    assert_eq!(bytes, expected);
+    let (short, remaining, _) = run(Some(used - 1));
+    assert_eq!(
+        short.unwrap_err().exit_code(),
+        ExitCode::CompressionEffortLimit
+    );
+    assert_eq!(remaining, Some(0));
+}
+
+#[test]
+fn offset_analysis_charges_cumulative_effort() {
+    let raw = include_bytes!("../tests/data/zlib_ng_offset.deflate");
+    let config = PreflateConfig {
+        verify_compression: false,
+        ..Default::default()
+    };
+    let mut ample = Some(1_000_000_000);
+    let expected = PreflateStreamProcessor::new(&config)
+        .decompress_with_effort(raw, &mut ample)
+        .unwrap();
+    let used = 1_000_000_000 - ample.unwrap();
+    let mut exact = Some(used);
+    let actual = PreflateStreamProcessor::new(&config)
+        .decompress_with_effort(raw, &mut exact)
+        .unwrap();
+    assert_eq!(actual.corrections, expected.corrections);
+    assert_eq!(exact, Some(0));
+    let mut short = Some(used - 1);
+    let error = PreflateStreamProcessor::new(&config)
+        .decompress_with_effort(raw, &mut short)
+        .err()
+        .unwrap();
+    assert_eq!(error.exit_code(), ExitCode::CompressionEffortLimit);
+    assert_eq!(short, Some(0));
+}
+
+#[test]
+fn offset_decoder_rejects_small_chain_budgets_and_survives_mutations() {
+    let raw = include_bytes!("../tests/data/zlib_ng_offset.deflate");
+    let (chunk, plain) = preflate_whole_deflate_stream(raw, &PreflateConfig::default()).unwrap();
+    for max_chain in [0, 1, 4095, 4097] {
+        let mut data = ReconstructionData::read(&chunk.corrections).unwrap();
+        data.parameters.max_chain = max_chain;
+        assert_eq!(
+            ReconstructionData::read(&data.write_with_mode(true))
+                .err()
+                .unwrap()
+                .exit_code(),
+            ExitCode::InvalidPredictionData
+        );
+    }
+    let check = |blob: &[u8]| {
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _ = recreate_whole_deflate_stream(plain.text(), blob);
+            })
+            .is_ok(),
+            "offset decoder panicked"
+        );
+    };
+    for window_bits in [0, 8, 9, 15, 16] {
+        for nice_length in [0, 3, 258, 259] {
+            let mut data = ReconstructionData::read(&chunk.corrections).unwrap();
+            data.parameters.window_bits = window_bits;
+            data.parameters.nice_length = nice_length;
+            check(&data.write_with_mode(true));
+        }
+    }
+    for length in 0..chunk.corrections.len() {
+        check(&chunk.corrections[..length]);
+    }
+    let original = ReconstructionData::read(&chunk.corrections).unwrap();
+    for index in 0..original.corrections.len() {
+        for bit in 0..8 {
+            let mut data = ReconstructionData::read(&chunk.corrections).unwrap();
+            data.corrections[index] ^= 1 << bit;
+            check(&data.write_with_mode(true));
         }
     }
 }

@@ -16,7 +16,7 @@ use crate::hash_chain::{HashChain, HashChainDefault, HashChainLibflate4, MAX_UPD
 use crate::preflate_error::{ExitCode, Result, err_exit_code};
 use crate::preflate_input::PreflateInput;
 
-use std::cmp;
+use std::{cell::Cell, cmp};
 
 #[derive(Debug, Copy, Clone)]
 #[allow(dead_code)]
@@ -84,9 +84,32 @@ pub fn new_hash_chain_holder(params: &TokenPredictorParameters) -> Box<dyn HashC
     }
 }
 
+pub fn new_hash_chain_holder_with_mode(
+    params: &TokenPredictorParameters,
+    offset_search: bool,
+) -> Box<dyn HashChainHolder> {
+    if !offset_search {
+        return new_hash_chain_holder(params);
+    }
+    let mut holder = HashChainHolderImpl::new(
+        params,
+        HashChainDefault::new(ZlibRotatingHashFixed::<5, 0x7fff> {}),
+    );
+    holder.offset_search = true;
+    Box::new(holder)
+}
+
 /// trait that is not dependent on the HashImplementation so it can
 /// be used in a concrete boxed type by the TokenPredictor
 pub trait HashChainHolder {
+    fn set_auxiliary_effort(&self, _effort: Option<u64>) {}
+    fn auxiliary_effort_remaining(&self) -> Option<u64> {
+        None
+    }
+    fn auxiliary_effort_exhausted(&self) -> bool {
+        false
+    }
+
     /// updates the hash dictionary for a given length of matches.
     ///
     /// If this is a literal, then the update policy is to add all the bytes to the dictionary.
@@ -179,9 +202,23 @@ struct HashChainHolderImpl<H: HashChain> {
     hash: H,
     params: TokenPredictorParameters,
     window_bytes: u32,
+    offset_search: bool,
+    auxiliary_effort: Cell<Option<u64>>,
+    auxiliary_exhausted: Cell<bool>,
 }
 
 impl<H: HashChain + 'static> HashChainHolder for HashChainHolderImpl<H> {
+    fn set_auxiliary_effort(&self, effort: Option<u64>) {
+        self.auxiliary_effort.set(effort);
+        self.auxiliary_exhausted.set(false);
+    }
+    fn auxiliary_effort_remaining(&self) -> Option<u64> {
+        self.auxiliary_effort.get()
+    }
+    fn auxiliary_effort_exhausted(&self) -> bool {
+        self.auxiliary_exhausted.get()
+    }
+
     fn update_hash(&mut self, length: u32, input: &PreflateInput) {
         debug_assert!(length <= MAX_UPDATE_HASH_BATCH);
 
@@ -344,7 +381,126 @@ impl<H: HashChain> HashChainHolderImpl<H> {
         Self {
             hash,
             window_bytes: 1 << params.window_bits,
+            offset_search: false,
+            auxiliary_effort: Cell::new(None),
+            auxiliary_exhausted: Cell::new(false),
             params: *params,
+        }
+    }
+
+    // Charge before performing each interior-chain probe. This is additional
+    // to the ordinary chain work charged by the stream processor.
+    fn charge_auxiliary_probe(&self) -> bool {
+        if let Some(remaining) = self.auxiliary_effort.get() {
+            if remaining == 0 {
+                self.auxiliary_exhausted.set(true);
+                return false;
+            }
+            self.auxiliary_effort.set(Some(remaining - 1));
+        }
+        true
+    }
+
+    // Rust adaptation of zlib-ng 2.3.3 match_tpl.h (LONGEST_MATCH_SLOW).
+    // Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler;
+    // portions Copyright (C) 2014-2021 Konstantin Nosov.
+    // Altered implementation: absolute positions and bounds-checked slices.
+    // See ../ZLIB_NG_LICENSE.txt for the zlib license.
+    /// zlib-ng's slow search switches to the most distant interior hash chain.
+    /// Positions are absolute; dictionary access supplies the virtual lazy byte.
+    fn match_offset_chains<const OFFSET: u32>(
+        &self,
+        prev_len: u32,
+        max_depth: u32,
+        input: &PreflateInput,
+    ) -> MatchResult {
+        let start = input.pos() + OFFSET;
+        let max_len = (input.total_length() - start).min(MAX_MATCH);
+        if max_len < 3 || max_len <= prev_len || max_depth == 0 {
+            return MatchResult::NoMoreMatchesFound;
+        }
+        let lazy = OFFSET == 1;
+        let limit = start.saturating_sub(self.window_bytes - MIN_LOOKAHEAD);
+        let mut current = self.hash.offset_head(input, OFFSET, lazy);
+        let mut offset = 0;
+        let mut best = prev_len.max(2);
+        let mut distance = 0;
+        let mut budget = max_depth;
+        if best >= 3 {
+            for i in 1..=best - 2 {
+                if !self.charge_auxiliary_probe() {
+                    return MatchResult::NoMoreMatchesFound;
+                }
+                let head = self.hash.offset_head(input, OFFSET + i, lazy);
+                if head < current {
+                    current = head;
+                    offset = i;
+                }
+            }
+        }
+        // Each ordinary chain step consumes budget. Interior switching after an
+        // improvement is bounded by strictly increasing match length (<=258).
+        let mut first = best < 3;
+        while current > 0
+            && current < start
+            && budget > 0
+            && (current > limit + offset || (first && current == limit))
+        {
+            first = false;
+            let match_start = current - offset;
+            let dist = start - match_start;
+            if dist > input.bytes_before() + OFFSET {
+                break;
+            }
+            let length = prefix_compare(
+                input.cur_chars(OFFSET as i32),
+                input.cur_chars(OFFSET as i32 - dist as i32),
+                max_len,
+            );
+            if length > best {
+                best = length;
+                distance = dist;
+                if best >= self.params.nice_length.min(max_len) {
+                    break;
+                }
+                if best > 3 && match_start + best < start {
+                    let mut next = match_start;
+                    offset = 0;
+                    for i in 0..=best - 3 {
+                        if !self.charge_auxiliary_probe() {
+                            return MatchResult::NoMoreMatchesFound;
+                        }
+                        let p = self.hash.offset_prev(input, match_start + i, lazy);
+                        if p < next {
+                            if p <= limit + i {
+                                return MatchResult::Success(DeflateTokenReference::new(
+                                    best, distance,
+                                ));
+                            }
+                            next = p;
+                            offset = i;
+                        }
+                    }
+                    current = next;
+                    let i = best - 4;
+                    if !self.charge_auxiliary_probe() {
+                        return MatchResult::NoMoreMatchesFound;
+                    }
+                    let head = self.hash.offset_head(input, OFFSET + i, lazy);
+                    if head < current {
+                        current = head;
+                        offset = i;
+                    }
+                    continue;
+                }
+            }
+            budget -= 1;
+            current = self.hash.offset_prev(input, current, lazy);
+        }
+        if distance == 0 {
+            MatchResult::NoMoreMatchesFound
+        } else {
+            MatchResult::Success(DeflateTokenReference::new(best, distance))
         }
     }
 
@@ -355,6 +511,9 @@ impl<H: HashChain> HashChainHolderImpl<H> {
         max_depth: u32,
         input: &PreflateInput,
     ) -> MatchResult {
+        if self.offset_search {
+            return self.match_offset_chains::<OFFSET>(prev_len, max_depth, input);
+        }
         let start_pos = input.pos() + OFFSET;
         let max_len = std::cmp::min(input.total_length() - start_pos, MAX_MATCH);
         if max_len
@@ -679,5 +838,41 @@ mod tests {
             libdeflate.hop_match(3, 1, &input).unwrap_err().exit_code(),
             ExitCode::RecompressFailed
         );
+    }
+}
+
+#[test]
+fn offset_search_accepts_initial_match_at_distance_limit() {
+    use crate::deflate::deflate_reader::parse_deflate_whole;
+    use crate::estimator::preflate_parameter_estimator::estimate_preflate_parameters;
+    use crate::preflate_input::PlainText;
+    let (parsed, fixture) =
+        parse_deflate_whole(include_bytes!("../tests/data/zlib_ng_offset.deflate")).unwrap();
+    let params = estimate_preflate_parameters(&parsed, &fixture).unwrap();
+    for distance in [32506, 32507] {
+        let start = distance + 1;
+        let mut data = vec![0; start as usize + 6];
+        data[1..4].copy_from_slice(b"abc");
+        data[start as usize..start as usize + 6].copy_from_slice(b"abcXYZ");
+        let plain = PlainText::new_with_data(data);
+        let mut input = PreflateInput::new(&plain);
+        let mut holder = new_hash_chain_holder_with_mode(&params, true);
+        while input.pos() < start {
+            let n = (start - input.pos()).min(256);
+            holder.update_hash(n, &input);
+            input.advance(n);
+        }
+        let result = holder.match_token_0(0, 4096, &input);
+        if distance == 32506 {
+            match result {
+                MatchResult::Success(r) => {
+                    assert_eq!(r.len(), 3);
+                    assert_eq!(r.dist(), distance);
+                }
+                other => panic!("missed boundary match: {other:?}"),
+            }
+        } else {
+            assert!(matches!(result, MatchResult::NoMoreMatchesFound));
+        }
     }
 }
