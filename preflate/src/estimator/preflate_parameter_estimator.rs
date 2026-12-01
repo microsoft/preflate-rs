@@ -88,10 +88,18 @@ pub enum BlockTypeStrategy {
 }
 
 /// From the plain text and the preflate blocks, estimate the preflate parameters
+#[cfg(test)]
 pub fn estimate_preflate_parameters(
     deflate_contents: &DeflateContents,
     plain_text: &PlainText,
 ) -> Result<TokenPredictorParameters> {
+    estimate_preflate_parameters_with_mode(deflate_contents, plain_text).map(|(params, _)| params)
+}
+
+pub fn estimate_preflate_parameters_with_mode(
+    deflate_contents: &DeflateContents,
+    plain_text: &PlainText,
+) -> Result<(TokenPredictorParameters, bool)> {
     let info = extract_preflate_info(&deflate_contents.blocks);
 
     let preflate_strategy = estimate_preflate_strategy(&info);
@@ -101,22 +109,25 @@ pub fn estimate_preflate_parameters(
         || preflate_strategy == PreflateStrategy::HuffOnly
     {
         // No dictionary used
-        return Ok(TokenPredictorParameters {
-            window_bits: 0,
-            very_far_matches_detected: false,
-            matches_to_start_detected: false,
-            strategy: preflate_strategy,
-            nice_length: 0,
-            add_policy: DictionaryAddPolicy::AddAll,
-            max_token_count: 16386,
-            zlib_compatible: true,
-            max_dist_3_matches: 0,
-            matching_type: MatchingType::Greedy,
-            max_chain: 0,
-            min_len: 0,
-            hash_algorithm: HashAlgorithm::None,
-            block_type_strategy: huff_strategy,
-        });
+        return Ok((
+            TokenPredictorParameters {
+                window_bits: 0,
+                very_far_matches_detected: false,
+                matches_to_start_detected: false,
+                strategy: preflate_strategy,
+                nice_length: 0,
+                add_policy: DictionaryAddPolicy::AddAll,
+                max_token_count: 16386,
+                zlib_compatible: true,
+                max_dist_3_matches: 0,
+                matching_type: MatchingType::Greedy,
+                max_chain: 0,
+                min_len: 0,
+                hash_algorithm: HashAlgorithm::None,
+                block_type_strategy: huff_strategy,
+            },
+            false,
+        ));
     }
 
     let window_bits = estimate_preflate_window_bits(info.max_dist);
@@ -137,26 +148,37 @@ pub fn estimate_preflate_parameters(
         add_policy,
     )?;
 
+    // The offset-search fallback may have replaced an underdetermined sparse
+    // insertion policy with the full dictionary it actually validated.
+    let add_policy = if cl.offset_search {
+        DictionaryAddPolicy::AddAll
+    } else {
+        add_policy
+    };
+
     let zlib_compatible = !info.matches_to_start_detected
         && !cl.very_far_matches_detected
         && (info.max_dist_3_matches < 4096 || add_policy != DictionaryAddPolicy::AddAll);
 
-    Ok(TokenPredictorParameters {
-        window_bits,
-        very_far_matches_detected: cl.very_far_matches_detected,
-        matches_to_start_detected: info.matches_to_start_detected,
-        strategy: estimate_preflate_strategy(&info),
-        nice_length: cl.nice_length,
-        add_policy: add_policy,
-        max_token_count,
-        zlib_compatible,
-        max_dist_3_matches: info.max_dist_3_matches,
-        matching_type: cl.match_type,
-        max_chain: cl.max_chain,
-        min_len: info.min_len,
-        hash_algorithm: cl.hash_algorithm,
-        block_type_strategy: estimate_preflate_huff_strategy(&info),
-    })
+    Ok((
+        TokenPredictorParameters {
+            window_bits,
+            very_far_matches_detected: cl.very_far_matches_detected,
+            matches_to_start_detected: info.matches_to_start_detected,
+            strategy: estimate_preflate_strategy(&info),
+            nice_length: cl.nice_length,
+            add_policy: add_policy,
+            max_token_count,
+            zlib_compatible,
+            max_dist_3_matches: info.max_dist_3_matches,
+            matching_type: cl.match_type,
+            max_chain: cl.max_chain,
+            min_len: info.min_len,
+            hash_algorithm: cl.hash_algorithm,
+            block_type_strategy: estimate_preflate_huff_strategy(&info),
+        },
+        cl.offset_search,
+    ))
 }
 
 #[derive(Encode, Decode, Debug, Copy, Clone, Eq, PartialEq)]
@@ -298,5 +320,38 @@ fn verify_zlibng_recognition() {
         } else {
             println!("{:?}", params);
         }
+    }
+}
+
+#[test]
+fn sparse_policy_is_not_proof_of_sparse_encoder_dictionary() {
+    use crate::deflate::deflate_reader::parse_deflate_whole;
+    for (bytes, limit) in [
+        (
+            &include_bytes!("../../tests/data/zlib_ng_sparse_0.deflate")[..],
+            198,
+        ),
+        (
+            &include_bytes!("../../tests/data/zlib_ng_sparse_1.deflate")[..],
+            178,
+        ),
+    ] {
+        let (parsed, plain) = parse_deflate_whole(bytes).unwrap();
+        assert_eq!(
+            estimate_add_policy(&parsed.blocks),
+            DictionaryAddPolicy::AddFirst(limit)
+        );
+        let (params, offset_search) =
+            estimate_preflate_parameters_with_mode(&parsed, &plain).unwrap();
+        assert!(offset_search);
+        assert_eq!(params.add_policy, DictionaryAddPolicy::AddAll);
+        assert_eq!(params.max_chain, 4096);
+        assert_eq!(
+            params.hash_algorithm,
+            HashAlgorithm::Zlib {
+                hash_mask: 32767,
+                hash_shift: 5
+            }
+        );
     }
 }

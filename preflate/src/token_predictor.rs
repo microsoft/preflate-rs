@@ -19,7 +19,7 @@ use crate::{
         preflate_parameter_estimator::{BlockTypeStrategy, TokenPredictorParameters},
         preflate_parse_config::MatchingType,
     },
-    hash_chain_holder::{HashChainHolder, MatchResult, new_hash_chain_holder},
+    hash_chain_holder::{HashChainHolder, MatchResult, new_hash_chain_holder_with_mode},
     preflate_error::{AddContext, ExitCode, PreflateError, Result, err_exit_code},
     preflate_input::PreflateInput,
     statistical_codec::{CodecCorrection, PredictionDecoder, PredictionEncoder},
@@ -33,6 +33,7 @@ pub struct TokenPredictor {
     params: TokenPredictorParameters,
     pending_reference: Option<DeflateTokenReference>,
     max_token_count: u32,
+    offset_search: bool,
 }
 
 impl std::fmt::Debug for TokenPredictor {
@@ -46,15 +47,40 @@ impl std::fmt::Debug for TokenPredictor {
 }
 
 impl TokenPredictor {
+    #[cfg(test)]
     pub fn new(params: &TokenPredictorParameters) -> Self {
-        let predictor_state = new_hash_chain_holder(params);
+        Self::new_with_mode(params, false)
+    }
+
+    pub fn new_with_mode(params: &TokenPredictorParameters, offset_search: bool) -> Self {
+        let predictor_state = new_hash_chain_holder_with_mode(params, offset_search);
 
         Self {
             state: predictor_state,
             params: *params,
+            offset_search,
             pending_reference: None,
             max_token_count: params.max_token_count.into(),
         }
+    }
+
+    pub fn set_auxiliary_effort(&self, effort: Option<u64>) {
+        self.state.set_auxiliary_effort(effort);
+    }
+    pub fn auxiliary_effort_remaining(&self) -> Option<u64> {
+        self.state.auxiliary_effort_remaining()
+    }
+    pub fn uses_offset_search(&self) -> bool {
+        self.offset_search
+    }
+    fn check_auxiliary_effort(&self) -> Result<()> {
+        if self.state.auxiliary_effort_exhausted() {
+            return err_exit_code(
+                ExitCode::CompressionEffortLimit,
+                "Offset-search auxiliary effort limit exceeded",
+            );
+        }
+        Ok(())
     }
 
     pub fn checksum(&self) -> DebugHash {
@@ -194,7 +220,7 @@ impl TokenPredictor {
             }*/
 
             let predicted_token = self.predict_token(input);
-
+            self.check_auxiliary_effort()?;
             /*
             let hash = self.state.calculate_hash();
             println!(
@@ -507,7 +533,8 @@ impl TokenPredictor {
             }
 
             // match is too small and far way to be worth encoding as a distance/length pair.
-            if match_token.len() == 3
+            if !self.offset_search
+                && match_token.len() == 3
                 && match_token.dist() > u32::from(self.params.max_dist_3_matches)
             {
                 return DeflateToken::Literal(input.cur_char(0));
@@ -525,7 +552,9 @@ impl TokenPredictor {
                 {
                     let mut max_depth = self.params.max_chain;
 
-                    if self.params.zlib_compatible && match_token.len() >= u32::from(good_length) {
+                    if (self.params.zlib_compatible || self.offset_search)
+                        && match_token.len() >= u32::from(good_length)
+                    {
                         // zlib shortens the amount we search by half if the match is "good" enough
                         max_depth >>= 2;
                     }
@@ -538,7 +567,7 @@ impl TokenPredictor {
                         if m.len() > match_token.len() {
                             self.pending_reference = Some(m);
 
-                            if !self.params.zlib_compatible {
+                            if !self.params.zlib_compatible && !self.offset_search {
                                 self.pending_reference = None;
                             }
                             return DeflateToken::Literal(input.cur_char(0));
@@ -576,6 +605,7 @@ impl TokenPredictor {
         */
 
         let match_token = self.state.match_token_0(0, self.params.max_chain, input);
+        self.check_auxiliary_effort()?;
 
         self.pending_reference = None;
 
@@ -587,6 +617,7 @@ impl TokenPredictor {
 
         // If we didn't find a match, try again with a larger chain
         let match_token = self.state.match_token_0(0, 4096, input);
+        self.check_auxiliary_effort()?;
 
         if let MatchResult::Success(m) = match_token {
             if m.len() >= MIN_MATCH {
@@ -770,4 +801,34 @@ pub fn test_predictor_incremental() {
 
         plain_text.shrink_to_dictionary();
     }
+}
+
+#[test]
+fn offset_search_matches_reduced_encoder_decision() {
+    use crate::deflate::deflate_reader::parse_deflate_whole;
+    use crate::estimator::preflate_parameter_estimator::estimate_preflate_parameters_with_mode;
+    let (contents, plain) =
+        parse_deflate_whole(include_bytes!("../tests/data/zlib_ng_offset.deflate")).unwrap();
+    let (params, mode) = estimate_preflate_parameters_with_mode(&contents, &plain).unwrap();
+    assert!(mode);
+    let mut predictor = TokenPredictor::new_with_mode(&params, mode);
+    let mut input = PreflateInput::new(&plain);
+    let mut checked = false;
+    assert_eq!(contents.blocks.len(), 1);
+    if let DeflateTokenBlockType::Huffman { tokens, .. } = &contents.blocks[0].block_type {
+        for token in tokens {
+            let predicted = predictor.predict_token(&input);
+            // This fixture is entirely token-perfect, including the formerly missed switch.
+            assert_eq!(predicted, *token, "offset {}", input.pos());
+            if input.pos() == 17407 {
+                assert_eq!(
+                    *token,
+                    DeflateToken::Reference(DeflateTokenReference::new(44, 17378))
+                );
+                checked = true;
+            }
+            predictor.commit_token(token, &mut input);
+        }
+    }
+    assert!(checked);
 }

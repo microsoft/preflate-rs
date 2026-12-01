@@ -22,6 +22,10 @@ pub trait HashTableDepthEstimator {
 
     fn max_chain_found(&self) -> u32;
 
+    fn uses_offset_chains(&self) -> bool {
+        false
+    }
+
     fn very_far_matches_detected(&self, wsize: u32) -> bool;
 
     fn hash_algorithm(&self) -> HashAlgorithm;
@@ -113,6 +117,9 @@ struct HashTableDepthEstimatorImpl<H: HashImplementation> {
     /// hash function used to calculate the hash
     hash: H,
 
+    /// Admission-only fallback for zlib-ng level 9 offset hash chains.
+    allow_offset_chains: bool,
+
     /// the dictionary add policy used to update the hash
     add_policy: DictionaryAddPolicy,
 
@@ -190,6 +197,9 @@ impl<H: HashImplementation> HashTableDepthEstimatorImpl<H> {
 }
 
 impl<H: HashImplementation> HashTableDepthEstimator for HashTableDepthEstimatorImpl<H> {
+    fn uses_offset_chains(&self) -> bool {
+        self.allow_offset_chains
+    }
     fn update_hash(&mut self, add_policy: DictionaryAddPolicy, input: &PreflateInput, length: u32) {
         self.add_policy = add_policy;
         add_policy.update_hash(
@@ -206,7 +216,38 @@ impl<H: HashImplementation> HashTableDepthEstimator for HashTableDepthEstimatorI
     fn match_depth(&mut self, token: DeflateTokenReference, input: &PreflateInput) -> bool {
         let mdepth = self.match_depth_internal(token, input);
 
-        self.max_chain_found = std::cmp::max(self.max_chain_found, mdepth);
+        // zlib-ng level 9 can reach a reference through a hash of an interior
+        // substring. A deep starting chain is not proof that its bounded search
+        // could not reach the reference. Selecting this candidate enables the
+        // versioned offset-search predictor for both encoding and reconstruction.
+        let admitted_depth = if mdepth >= 4096
+            && self.allow_offset_chains
+            && self.add_policy == DictionaryAddPolicy::AddAll
+        {
+            let max_offset = token
+                .len()
+                .saturating_sub(H::NUM_HASH_BYTES as u32)
+                .min(token.dist().saturating_sub(1));
+            let reachable = (1..=max_offset).any(|offset| {
+                let h = self.hash.get_hash(input.cur_chars(offset as i32));
+                let node = (input.pos() - token.dist() + offset) as u16;
+                let head = self.head[h as usize];
+                if self.chain_depth_hash_verify[node as usize] != h
+                    || self.chain_depth_hash_verify[head as usize] != h
+                {
+                    return false;
+                }
+                let depth = self.chain_depth[head as usize] - self.chain_depth[node as usize];
+                (0..4096).contains(&depth)
+            });
+            if !reachable {
+                return false;
+            }
+            4095 // retain the full, unchanged 4096-entry prediction budget
+        } else {
+            mdepth
+        };
+        self.max_chain_found = std::cmp::max(self.max_chain_found, admitted_depth);
 
         if mdepth == 0 {
             self.longest_dist_at_hop_0 = std::cmp::max(self.longest_dist_at_hop_0, token.dist());
@@ -215,7 +256,7 @@ impl<H: HashImplementation> HashTableDepthEstimator for HashTableDepthEstimatorI
                 std::cmp::max(self.longest_dist_at_hop_1_plus, token.dist());
         }
 
-        mdepth < 4096
+        admitted_depth < 4096
     }
 
     fn hash_algorithm(&self) -> HashAlgorithm {
@@ -311,6 +352,14 @@ impl HashTableDepthEstimator for HashTableDepthEstimatorLibdeflate {
 }
 
 /// Factory function to create a new HashTableDepthEstimator based on the hash algorithm
+/// Separate fallback: preserve the ranking and behavior of ordinary candidates.
+/// Only valid with AddAll; callers must not use it with sparse dictionaries.
+pub fn new_offset_depth_estimator() -> Box<dyn HashTableDepthEstimator> {
+    let mut estimator = HashTableDepthEstimatorImpl::box_new(ZlibRotatingHashFixed::<5, 32767> {});
+    estimator.allow_offset_chains = true;
+    estimator
+}
+
 pub fn new_depth_estimator(hash_algorithm: HashAlgorithm) -> Box<dyn HashTableDepthEstimator> {
     match hash_algorithm {
         HashAlgorithm::None => panic!("No hash algorithm specified"),
@@ -464,4 +513,31 @@ fn verify_max_chain_length() {
             max_chain_length
         );
     }
+}
+
+#[test]
+fn offset_candidate_admits_zlib_ng_reference_beyond_start_chain_budget() {
+    use crate::deflate::deflate_reader::parse_deflate_whole;
+    let bytes = include_bytes!("../../tests/data/zlib_ng_offset.deflate");
+    let (parsed, plain) = parse_deflate_whole(bytes).unwrap();
+    let mut ordinary = vec![new_depth_estimator(HashAlgorithm::Zlib {
+        hash_mask: 32767,
+        hash_shift: 5,
+    })];
+    run_depth_candidates(DictionaryAddPolicy::AddAll, &parsed, &plain, &mut ordinary);
+    assert!(ordinary.is_empty());
+    let mut offset = vec![new_offset_depth_estimator()];
+    run_depth_candidates(DictionaryAddPolicy::AddAll, &parsed, &plain, &mut offset);
+    assert_eq!(offset.len(), 1);
+    assert_eq!(offset[0].max_chain_found(), 4095);
+}
+
+#[test]
+fn offset_candidate_still_rejects_when_every_chain_exceeds_budget() {
+    let plain = PlainText::new_with_data(vec![b'a'; 6000]);
+    let mut input = PreflateInput::new(&plain);
+    let mut candidate = new_offset_depth_estimator();
+    candidate.update_hash(DictionaryAddPolicy::AddAll, &input, 5000);
+    input.advance(5000);
+    assert!(!candidate.match_depth(DeflateTokenReference::new(44, 4500), &input));
 }

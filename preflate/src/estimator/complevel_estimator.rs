@@ -16,7 +16,10 @@ use crate::{
 
 use super::{
     add_policy_estimator::DictionaryAddPolicy,
-    depth_estimator::{HashTableDepthEstimator, new_depth_estimator, run_depth_candidates},
+    depth_estimator::{
+        HashTableDepthEstimator, new_depth_estimator, new_offset_depth_estimator,
+        run_depth_candidates,
+    },
     preflate_parse_config::{
         MatchingType, SLOW_PREFLATE_PARSER_SETTINGS, ZLIB_PREFLATE_PARSER_SETTINGS,
     },
@@ -24,6 +27,7 @@ use super::{
 
 #[derive(Default)]
 pub struct CompLevelInfo {
+    pub offset_search: bool,
     pub very_far_matches_detected: bool,
     pub hash_algorithm: HashAlgorithm,
     pub match_type: MatchingType,
@@ -61,6 +65,10 @@ pub fn estimate_preflate_comp_level(
 
         // RandomVector candidate
         candidates.push(new_depth_estimator(HashAlgorithm::RandomVector));
+
+        if add_policy == DictionaryAddPolicy::AddAll {
+            candidates.push(new_offset_depth_estimator());
+        }
     } else {
         // Libflate4 fast (only 4 bytes or more)
         candidates.push(new_depth_estimator(HashAlgorithm::Libdeflate4Fast));
@@ -73,6 +81,39 @@ pub fn estimate_preflate_comp_level(
     }
 
     run_depth_candidates(add_policy, deflate_contents, plain_text, &mut candidates);
+
+    // The inferred sparse policy is a lower bound on dictionary insertions,
+    // not proof that unreferenced positions were skipped. Only after all its
+    // candidates fail, try one full-dictionary offset-search candidate. Together
+    // with the six ordinary candidates this stays within the existing seven-
+    // candidate analysis budget; interior probes are charged separately there.
+    if min_len == 3
+        && add_policy != DictionaryAddPolicy::AddAll
+        && candidates.iter().all(|c| c.max_chain_found() >= 4096)
+    {
+        let mut fallback = vec![new_offset_depth_estimator()];
+        run_depth_candidates(
+            DictionaryAddPolicy::AddAll,
+            deflate_contents,
+            plain_text,
+            &mut fallback,
+        );
+        if let Some(candidate) = fallback.first()
+            && candidate.max_chain_found() < 4096
+        {
+            return Ok(CompLevelInfo {
+                offset_search: true,
+                very_far_matches_detected: candidate.very_far_matches_detected(wsize),
+                hash_algorithm: candidate.hash_algorithm(),
+                match_type: MatchingType::Lazy {
+                    good_length: 32,
+                    max_lazy: 258,
+                },
+                nice_length: 258,
+                max_chain: 4096,
+            });
+        }
+    }
 
     if candidates.is_empty() {
         return err_exit_code(ExitCode::NoCompressionCandidates, "no candidates found");
@@ -127,6 +168,7 @@ pub fn estimate_preflate_comp_level(
     }
 
     Ok(CompLevelInfo {
+        offset_search: candidate.uses_offset_chains(),
         very_far_matches_detected: candidate.very_far_matches_detected(wsize),
         match_type,
         nice_length,

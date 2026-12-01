@@ -40,12 +40,21 @@ The library detects and models the following DEFLATE implementations:
 | Compressor | Notes |
 |---|---|
 | [zlib](https://github.com/madler/zlib) | All levels; near-zero overhead |
-| [zlib-ng](https://github.com/zlib-ng/zlib-ng) | All levels except level 9 |
+| [zlib-ng](https://github.com/zlib-ng/zlib-ng) | Levels 0–8; partial level-9 support (see below) |
 | [libdeflate](https://github.com/ebiggers/libdeflate) | 4-byte hash table variant detected |
 | [miniz / miniz_oxide](https://github.com/richgel999/miniz) | Fastest mode uses distinct hash function |
 | Windows zlib | Built-in PNG codec and shell ZIP compression |
 
 Unrecognized compressors still round-trip correctly — the corrections overhead is simply higher.
+
+Some zlib-ng level-9 streams are detected through an interior-hash-chain estimator
+and use an offset-chain search predictor. Detection is partial: the core analysis
+API can still return `NoCompressionCandidates` for other level-9 streams.
+Offset-search reconstruction blobs use version `0x82`; other modes retain `0x81`.
+This decoder reads both versions, preserving the original predictor for existing
+`0x81` blobs. Older decoders reject `0x82` blobs rather than silently replaying them
+with different prediction semantics. The offset-search implementation is adapted
+from zlib-ng 2.3.3; see [its license](preflate/ZLIB_NG_LICENSE.txt).
 
 ---
 
