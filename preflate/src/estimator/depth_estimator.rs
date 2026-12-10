@@ -49,7 +49,7 @@ impl HashTableDepthEstimator for MinizDepthEstimator {
 
                 for i in 0..length {
                     let length3hash = MiniZHash::default().get_hash(&chars[i as usize..]);
-                    self.positions[length3hash as usize] = pos + i;
+                    self.positions[length3hash as usize] = pos.wrapping_add(i);
                 }
             },
         );
@@ -58,7 +58,7 @@ impl HashTableDepthEstimator for MinizDepthEstimator {
     fn match_depth(&mut self, token: DeflateTokenReference, input: &PreflateInput) -> bool {
         let length3hash = MiniZHash::default().get_hash(input.cur_chars(0));
         let dictpos = self.positions[length3hash as usize];
-        let distance3 = input.pos() - dictpos;
+        let distance3 = input.pos().wrapping_sub(dictpos);
 
         if distance3 == token.dist() {
             self.zero_chain_found += 1;
@@ -168,7 +168,7 @@ impl<H: HashImplementation> HashTableDepthEstimatorImpl<H> {
     }
 
     fn match_depth_internal(&self, token: DeflateTokenReference, input: &PreflateInput<'_>) -> u32 {
-        let match_pos = (input.pos() - token.dist()) as u16;
+        let match_pos = input.pos().wrapping_sub(token.dist()) as u16;
 
         let h = self.hash.get_hash(input.cur_chars(0));
         let head = self.head[h as usize];
@@ -255,7 +255,7 @@ impl HashTableDepthEstimatorLibdeflate {
         for i in 0..length {
             let h = LIB_DEFLATE3_HASH.get_hash(&chars[i as usize..]);
 
-            self.head3[h as usize] = pos + i;
+            self.head3[h as usize] = pos.wrapping_add(i);
         }
     }
 }
@@ -278,7 +278,7 @@ impl HashTableDepthEstimator for HashTableDepthEstimatorLibdeflate {
     /// match node.
     fn match_depth(&mut self, token: DeflateTokenReference, input: &PreflateInput) -> bool {
         let length3hash = LIB_DEFLATE3_HASH.get_hash(input.cur_chars(0));
-        let distance3 = input.pos() - self.head3[length3hash as usize];
+        let distance3 = input.pos().wrapping_sub(self.head3[length3hash as usize]);
 
         let mdepth = if distance3 == token.dist() {
             1

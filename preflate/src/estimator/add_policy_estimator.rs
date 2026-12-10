@@ -81,7 +81,7 @@ impl DictionaryAddPolicy {
                         update_fn(input, pos, length);
                     } else {
                         update_fn(input, pos, 1);
-                        update_fn(&input[length as usize - 1..], pos + length - 1, 1);
+                        update_fn(&input[length as usize - 1..], pos.wrapping_add(length - 1), 1);
                     }
                 }
                 DictionaryAddPolicy::AddFirstExcept4kBoundary => {
@@ -92,7 +92,7 @@ impl DictionaryAddPolicy {
                 DictionaryAddPolicy::AddFirstWith32KBoundary => {
                     update_fn(input, pos, 1);
                     if is_at_32k_boundary(length, pos) {
-                        update_fn(&input[length as usize - 1..], pos + length - 1, 1);
+                        update_fn(&input[length as usize - 1..], pos.wrapping_add(length - 1), 1);
                     }
                 }
             }
@@ -105,7 +105,7 @@ impl DictionaryAddPolicy {
 fn is_at_32k_boundary(length: u32, pos: u32) -> bool {
     length > 1
         && (((pos) & 0x7fff) <= (32768 - 0x106))
-        && (((pos + length) & 0x7fff) >= (32768 - 0x106))
+        && ((pos.wrapping_add(length) & 0x7fff) >= (32768 - 0x106))
 }
 
 /// When adding matches to the dictionary, some of the fast variants

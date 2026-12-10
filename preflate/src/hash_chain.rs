@@ -45,9 +45,9 @@ impl InternalPosition {
 }
 
 impl InternalPosition {
-    fn from_absolute(pos: u32, total_shift: i32) -> Self {
+    fn from_absolute(pos: u32, total_shift: u32) -> Self {
         Self {
-            pos: u16::try_from(pos as i32 - total_shift).unwrap(),
+            pos: u16::try_from(pos.wrapping_sub(total_shift)).unwrap(),
         }
     }
 }
@@ -148,7 +148,7 @@ pub trait HashChain {
 /// Default hash chain for a given hash function periodically normalizes the hash table
 pub struct HashChainDefault<H: HashImplementation> {
     hash_table: Box<HashTable>,
-    total_shift: i32,
+    total_shift: u32,
     hash: H,
 }
 
@@ -158,7 +158,7 @@ impl<H: HashImplementation> HashChainDefault<H> {
         // so this means that all valid values will be >= 8, otherwise the very first hash
         // offset would be zero and so it would get missed
         HashChainDefault {
-            total_shift: -8,
+            total_shift: 0u32.wrapping_sub(8),
             hash_table: HashTable::default_boxed(),
             hash: hash,
         }
@@ -169,7 +169,7 @@ impl<H: HashImplementation> HashChainDefault<H> {
 
         self.hash_table.reshift::<DELTA>();
 
-        self.total_shift += DELTA as i32;
+        self.total_shift = self.total_shift.wrapping_add(DELTA as u32);
     }
 }
 
@@ -180,7 +180,7 @@ impl<H: HashImplementation> HashChain for HashChainDefault<H> {
         input: &PreflateInput,
     ) -> impl Iterator<Item = u32> + 'a {
         let ref_pos: InternalPosition =
-            InternalPosition::from_absolute(input.pos() + OFFSET, self.total_shift);
+            InternalPosition::from_absolute(input.pos().wrapping_add(OFFSET), self.total_shift);
 
         // if we have a match that needs to be inserted at the head first before
         // we start walking the chain
@@ -243,7 +243,7 @@ impl<H: HashImplementation> HashChain for HashChainDefault<H> {
     fn update_hash(&mut self, input: &[u8], pos: u32, length: u32) {
         assert!(length <= MAX_UPDATE_HASH_BATCH);
 
-        if pos as i32 - self.total_shift >= 0xfe08 {
+        if pos.wrapping_sub(self.total_shift) >= 0xfe08 {
             self.reshift();
         }
 
@@ -262,7 +262,7 @@ impl<H: HashImplementation> HashChain for HashChainDefault<H> {
 pub struct HashChainLibflate4 {
     hash_table: Box<HashTable>,
     hash_table_3: Box<HashTable>,
-    total_shift: i32,
+    total_shift: u32,
 }
 
 impl HashChainLibflate4 {
@@ -271,7 +271,7 @@ impl HashChainLibflate4 {
         // so this means that all valid values will be >= 8, otherwise the very first hash
         // offset would be zero and so it would get missed
         HashChainLibflate4 {
-            total_shift: -8,
+            total_shift: 0u32.wrapping_sub(8),
             hash_table: HashTable::default_boxed(),
             hash_table_3: HashTable::default_boxed(),
         }
@@ -286,7 +286,7 @@ impl HashChain for HashChainLibflate4 {
         &'a self,
         input: &PreflateInput,
     ) -> impl Iterator<Item = u32> + 'a {
-        let ref_pos = InternalPosition::from_absolute(input.pos() + OFFSET, self.total_shift);
+        let ref_pos = InternalPosition::from_absolute(input.pos().wrapping_add(OFFSET), self.total_shift);
 
         // if we have a match that needs to be inserted at the head first before
         // we start walking the chain
@@ -354,13 +354,13 @@ impl HashChain for HashChainLibflate4 {
     fn update_hash(&mut self, input: &[u8], pos: u32, length: u32) {
         assert!(length <= MAX_UPDATE_HASH_BATCH);
 
-        if pos as i32 - self.total_shift >= 0xfe08 {
+        if pos.wrapping_sub(self.total_shift) >= 0xfe08 {
             const DELTA: usize = 0x7e00;
 
             self.hash_table.reshift::<DELTA>();
             self.hash_table_3.reshift::<DELTA>();
 
-            self.total_shift += DELTA as i32;
+            self.total_shift = self.total_shift.wrapping_add(DELTA as u32);
         }
 
         let pos = InternalPosition::from_absolute(pos, self.total_shift);
