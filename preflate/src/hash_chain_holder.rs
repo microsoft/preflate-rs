@@ -308,7 +308,7 @@ impl<H: HashChain + 'static> HashChainHolder for HashChainHolderImpl<H> {
 
         self.hash.update_hash(
             input.cur_chars(-(length as i32)),
-            input.pos() - length,
+            input.pos().wrapping_sub(length),
             length,
         );
     }
@@ -355,8 +355,8 @@ impl<H: HashChain> HashChainHolderImpl<H> {
         max_depth: u32,
         input: &PreflateInput,
     ) -> MatchResult {
-        let start_pos = input.pos() + OFFSET;
-        let max_len = std::cmp::min(input.total_length() - start_pos, MAX_MATCH);
+        let start_pos = input.pos().wrapping_add(OFFSET);
+        let max_len = std::cmp::min(input.total_length().wrapping_sub(start_pos), MAX_MATCH);
         if max_len
             < std::cmp::max(
                 prev_len + 1,

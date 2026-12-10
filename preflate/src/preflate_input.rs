@@ -19,7 +19,7 @@ pub struct PlainText {
     prefix_length: i32,
 
     /// the current position with regard to the shrinking dictionary
-    pos_offset: i32,
+    pos_offset: u32,
 }
 
 impl std::fmt::Debug for PlainText {
@@ -57,7 +57,9 @@ impl PlainText {
     /// is a maximum of 32KB in size.
     pub fn shrink_to_dictionary(&mut self) {
         //self.prefix_length = self.data.len() as i32;
-        self.pos_offset += self.data.len() as i32 - self.prefix_length;
+        self.pos_offset = self
+            .pos_offset
+            .wrapping_add((self.data.len() - self.prefix_length as usize) as u32);
 
         let amount_to_keep = self.data.len().min(32768);
 
@@ -78,9 +80,7 @@ impl PlainText {
     }
 
     pub fn check_growth(&self, amount: usize) -> Result<()> {
-        let remaining = (i32::MAX as usize)
-            .saturating_sub(self.pos_offset as usize)
-            .saturating_sub(self.data.len());
+        let remaining = (i32::MAX as usize).saturating_sub(self.data.len());
         if amount > remaining {
             return err_exit_code(
                 ExitCode::PlainTextLimit,
@@ -92,7 +92,7 @@ impl PlainText {
 
     /// the total length of the data from the beginning
     pub fn total_length(&self) -> u32 {
-        self.pos_offset as u32 + self.len() as u32
+        self.pos_offset.wrapping_add(self.len() as u32)
     }
 
     /// the data excluding the prefix
@@ -173,7 +173,7 @@ impl<'a> PreflateInput<'a> {
 
     #[inline(always)]
     pub fn pos(&self) -> u32 {
-        (self.pos + self.data.pos_offset - self.data.prefix_length) as u32
+        ((self.pos - self.data.prefix_length) as u32).wrapping_add(self.data.pos_offset)
     }
 
     /// total length of the data all the way back to the beginning
@@ -253,13 +253,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plaintext_growth_checks_signed_position_range() {
+    fn plaintext_position_wraps() {
         let mut data = PlainText::new();
-        data.pos_offset = i32::MAX - 1;
-        assert!(data.check_growth(1).is_ok());
-        assert!(data.check_growth(2).is_err());
-        data.append(&[1]);
-        assert!(data.check_growth(1).is_err());
+        data.pos_offset = u32::MAX - 1;
+        assert!(data.check_growth(1 << 20).is_ok());
+        data.append(&[1, 2, 3]);
+        assert_eq!(data.total_length(), 1);
+        data.shrink_to_dictionary();
+        assert_eq!(data.pos_offset, 1);
     }
 
     #[test]
