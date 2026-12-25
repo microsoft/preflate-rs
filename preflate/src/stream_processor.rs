@@ -34,7 +34,11 @@ use crate::{
 ///
 /// The high bit is set because unversioned blobs from 0.7 and earlier start with a small bitcode
 /// byte (0x00 or 0x01 in practice), so they are rejected here instead of being misinterpreted.
-pub(crate) const RECONSTRUCTION_DATA_VERSION: u8 = 0x81;
+///
+/// 0x82 adds `ReconstructionData::final_truncation` for the `allow_truncated_stream` opt-in.
+/// 0x81 corrections cannot decode cleanly under the new struct layout, so the version is bumped
+/// to reject them up front with a clear error instead of risking silent bitcode misreads.
+pub(crate) const RECONSTRUCTION_DATA_VERSION: u8 = 0x82;
 
 /// the data required to reconstruct the deflate stream exactly the way that it was
 #[derive(Encode, Decode)]
