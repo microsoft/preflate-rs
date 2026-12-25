@@ -72,13 +72,14 @@ impl DeflateWriter {
                 tokens,
                 huffman_type,
             } => {
+                let emit_eob = block.truncated.is_none();
                 match huffman_type {
                     DeflateHuffmanType::Static => {
                         self.bitwriter
                             .write(u32::from(block.last), 1, &mut self.output);
                         self.bitwriter.write(1, 2, &mut self.output);
                         let huffman_writer = HuffmanWriter::start_fixed_huffman_table();
-                        self.encode_huffman(tokens, &huffman_writer);
+                        self.encode_huffman(tokens, &huffman_writer, emit_eob);
                     }
                     DeflateHuffmanType::Dynamic {
                         huffman_encoding, ..
@@ -88,7 +89,8 @@ impl DeflateWriter {
                         if !is_valid_huffman_code_lengths(&huffman_encoding.code_lengths)
                             || !is_valid_huffman_code_lengths(&literal_lengths)
                             || !is_valid_huffman_code_lengths(&distance_lengths)
-                            || literal_lengths.get(256).is_none_or(|&length| length == 0)
+                            || (emit_eob
+                                && literal_lengths.get(256).is_none_or(|&length| length == 0))
                             || huffman_encoding.lengths.iter().any(|&(code, length)| {
                                 let symbol = if code == TreeCodeType::Code {
                                     length as usize
@@ -132,11 +134,27 @@ impl DeflateWriter {
                             &mut self.output,
                         )?;
 
-                        self.encode_huffman(tokens, &huffman_writer);
+                        self.encode_huffman(tokens, &huffman_writer, emit_eob);
                     }
                 }
 
-                if block.last {
+                if let Some(info) = &block.truncated {
+                    // Emit the saved trailing bits of the partially-consumed
+                    // byte, then any remaining whole bytes verbatim. This
+                    // reproduces the original compressed tail byte-for-byte
+                    // for streams that end before BFINAL/EOB (spec violation,
+                    // but common from older PDF producers).
+                    if info.trailing_bits > 0 {
+                        self.bitwriter.write(
+                            u32::from(info.trailing_value)
+                                & ((1u32 << info.trailing_bits) - 1),
+                            u32::from(info.trailing_bits),
+                            &mut self.output,
+                        );
+                    }
+                    self.bitwriter.flush_whole_bytes(&mut self.output);
+                    self.output.extend_from_slice(&info.trailing_bytes);
+                } else if block.last {
                     self.bitwriter.pad(0, &mut self.output);
                 }
             }
@@ -149,7 +167,12 @@ impl DeflateWriter {
         self.bitwriter.flush_whole_bytes(&mut self.output);
     }
 
-    fn encode_huffman(&mut self, tokens: &Vec<DeflateToken>, huffman_writer: &HuffmanWriter) {
+    fn encode_huffman(
+        &mut self,
+        tokens: &Vec<DeflateToken>,
+        huffman_writer: &HuffmanWriter,
+        emit_eob: bool,
+    ) {
         for token in tokens {
             match token {
                 DeflateToken::Literal(lit) => {
@@ -195,7 +218,9 @@ impl DeflateWriter {
             }
         }
 
-        huffman_writer.write_literal(&mut self.bitwriter, &mut self.output, 256);
+        if emit_eob {
+            huffman_writer.write_literal(&mut self.bitwriter, &mut self.output, 256);
+        }
     }
 }
 
@@ -217,6 +242,7 @@ fn roundtrip_deflate_writer() {
                 huffman_type: DeflateHuffmanType::Static,
             },
             last: false,
+            truncated: None,
         },
         DeflateTokenBlock {
             block_type: DeflateTokenBlockType::Huffman {
@@ -228,12 +254,14 @@ fn roundtrip_deflate_writer() {
                 huffman_type: DeflateHuffmanType::Static,
             },
             last: false,
+            truncated: None,
         },
         DeflateTokenBlock {
             block_type: DeflateTokenBlockType::Stored {
                 uncompressed: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             },
             last: false,
+            truncated: None,
         },
         DeflateTokenBlock {
             block_type: DeflateTokenBlockType::Huffman {
@@ -247,6 +275,7 @@ fn roundtrip_deflate_writer() {
                 huffman_type: DeflateHuffmanType::Static,
             },
             last: true,
+            truncated: None,
         },
     ];
 
@@ -315,6 +344,7 @@ fn dynamic_tree_rejects_missing_emitted_symbols() {
                 },
             },
             last: true,
+            truncated: None,
         };
         let mut writer = DeflateWriter::new();
         assert_eq!(

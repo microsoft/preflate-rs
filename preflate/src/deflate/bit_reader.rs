@@ -44,6 +44,13 @@ impl BitReader {
         wret as u8
     }
 
+    /// Return the leftover bits currently held in the buffer (less than
+    /// the full `bits_left()`). The caller is expected to know the count
+    /// — this is used when snapshotting a partial trailing byte.
+    pub fn buffered_bits(&self) -> u64 {
+        self.bits
+    }
+
     /// Fill the buffer with the next bytes from the BufRead without consuming them.
     pub fn read_ahead(&mut self, reader: &mut impl BufRead) {
         if let Ok(buffer) = reader.fill_buf() {

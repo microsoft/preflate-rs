@@ -7,7 +7,9 @@
 use byteorder::{LittleEndian, ReadBytesExt};
 
 use crate::{
-    deflate::deflate_token::{DeflateHuffmanType, DeflateToken, DeflateTokenReference},
+    deflate::deflate_token::{
+        DeflateHuffmanType, DeflateToken, DeflateTokenReference, TruncationInfo,
+    },
     preflate_error::{AddContext, ExitCode, Result, err_exit_code},
     preflate_input::PlainText,
     stream_processor::charge_effort,
@@ -42,6 +44,11 @@ pub struct DeflateParser {
     /// how big the plain text can get before we return an error
     /// this is to prevent a zipbomb from blowing up our memory usage
     plain_text_limit: usize,
+
+    /// When true, parser accepts streams whose final block is cut off
+    /// before the end-of-block symbol and/or BFINAL=1. The final block
+    /// is marked with `truncated: Some(_)`. See `PreflateConfig::allow_truncated_stream`.
+    allow_truncated: bool,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -52,11 +59,16 @@ enum DeflateParserState {
 
 impl DeflateParser {
     pub fn new(plain_text_limit: usize) -> Self {
+        Self::with_truncation(plain_text_limit, false)
+    }
+
+    pub fn with_truncation(plain_text_limit: usize, allow_truncated: bool) -> Self {
         Self {
             state: DeflateParserState::StartBlock,
             bit_reader: BitReader::new(),
             plain_text: PlainText::new(),
             plain_text_limit,
+            allow_truncated,
         }
     }
 
@@ -224,6 +236,7 @@ impl DeflateParser {
                     blocks.push(DeflateTokenBlock {
                         block_type: DeflateTokenBlockType::Stored { uncompressed },
                         last,
+                        truncated: None,
                     });
                 }
                 1 => {
@@ -232,7 +245,7 @@ impl DeflateParser {
 
                     let mut tokens = Vec::new();
                     let decoder = HuffmanReader::create_fixed()?;
-                    decode_tokens(
+                    let outcome = decode_tokens(
                         &decoder,
                         &mut tokens,
                         &mut self.plain_text,
@@ -240,16 +253,25 @@ impl DeflateParser {
                         reader,
                         self.plain_text_limit,
                         effort,
+                        self.allow_truncated,
                     )
                     .context()?;
 
+                    let truncated = truncation_from_outcome(outcome);
+                    let was_truncated = truncated.is_some();
                     blocks.push(DeflateTokenBlock {
                         block_type: DeflateTokenBlockType::Huffman {
                             tokens,
                             huffman_type: DeflateHuffmanType::Static,
                         },
                         last,
+                        truncated,
                     });
+                    if was_truncated {
+                        self.state = DeflateParserState::Done;
+                        *checkpoint = self.checkpoint(reader);
+                        return Ok(());
+                    }
                 }
 
                 2 => {
@@ -262,7 +284,7 @@ impl DeflateParser {
 
                     // don't checkpoint dynamic huffman blocks since they don't get very big
                     // and it adds unnecessary complexity
-                    decode_tokens(
+                    let outcome = decode_tokens(
                         &decoder,
                         &mut tokens,
                         &mut self.plain_text,
@@ -270,16 +292,25 @@ impl DeflateParser {
                         reader,
                         self.plain_text_limit,
                         effort,
+                        self.allow_truncated,
                     )
                     .context()?;
 
+                    let truncated = truncation_from_outcome(outcome);
+                    let was_truncated = truncated.is_some();
                     blocks.push(DeflateTokenBlock {
                         block_type: DeflateTokenBlockType::Huffman {
                             tokens,
                             huffman_type: DeflateHuffmanType::Dynamic { huffman_encoding },
                         },
                         last,
+                        truncated,
                     });
+                    if was_truncated {
+                        self.state = DeflateParserState::Done;
+                        *checkpoint = self.checkpoint(reader);
+                        return Ok(());
+                    }
                 }
 
                 _ => return err_exit_code(ExitCode::InvalidDeflate, "Invalid block type"),
@@ -301,6 +332,84 @@ impl DeflateParser {
     }
 }
 
+/// Result of decoding tokens up to the end of a Huffman block.
+enum DecodeTokensOutcome {
+    /// We saw the end-of-block symbol (literal code 256).
+    Complete,
+    /// Input ran out before a full next token could be decoded, and
+    /// `allow_truncated` was enabled. The last-good token boundary is
+    /// the state captured in `info`.
+    Truncated(TruncationInfo),
+}
+
+fn truncation_from_outcome(outcome: DecodeTokensOutcome) -> Option<TruncationInfo> {
+    match outcome {
+        DecodeTokensOutcome::Complete => None,
+        DecodeTokensOutcome::Truncated(info) => Some(info),
+    }
+}
+
+/// Snapshot of the exact bit-stream position at a token boundary.
+/// Cheap enough to take on every iteration.
+#[derive(Clone)]
+struct TokenBoundary {
+    bit_reader: BitReader,
+    reader_position: u64,
+}
+
+impl TokenBoundary {
+    fn capture(bit_reader: &BitReader, reader: &Cursor<&[u8]>) -> Self {
+        Self {
+            bit_reader: bit_reader.clone(),
+            reader_position: reader.position(),
+        }
+    }
+
+    fn restore(self, bit_reader: &mut BitReader, reader: &mut Cursor<&[u8]>) {
+        *bit_reader = self.bit_reader;
+        reader.set_position(self.reader_position);
+    }
+}
+
+/// Capture everything in the stream past the current logical position
+/// so [`DeflateWriter`] can reproduce the original byte sequence exactly.
+fn snapshot_truncation(
+    bit_reader: &mut BitReader,
+    reader: &mut Cursor<&[u8]>,
+) -> TruncationInfo {
+    // Push the read-ahead buffer back into the cursor so that
+    // reader.position() is a real byte offset and bit_reader
+    // holds only the 0-7 partial-byte bits still owed to the stream.
+    bit_reader.undo_read_ahead(reader);
+
+    let trailing_bits = bit_reader.bits_left() as u8;
+    debug_assert!(trailing_bits < 8);
+    let mask: u64 = if trailing_bits == 0 {
+        0
+    } else {
+        (1u64 << trailing_bits) - 1
+    };
+    let trailing_value = (bit_reader.buffered_bits() & mask) as u8;
+
+    // Drain the remaining whole bytes verbatim.
+    let data = *reader.get_ref();
+    let position = reader.position() as usize;
+    let trailing_bytes = if position < data.len() {
+        data[position..].to_vec()
+    } else {
+        Vec::new()
+    };
+    // Mark the reader fully consumed so subsequent read_padding_bits
+    // checks and position calculations behave.
+    reader.set_position(data.len() as u64);
+
+    TruncationInfo {
+        trailing_bits,
+        trailing_value,
+        trailing_bytes,
+    }
+}
+
 fn decode_tokens(
     decoder: &HuffmanReader,
     tokens: &mut Vec<DeflateToken>,
@@ -309,72 +418,110 @@ fn decode_tokens(
     reader: &mut Cursor<&[u8]>,
     plain_text_limit: usize,
     effort: &mut Option<u64>,
-) -> Result<()> {
+    allow_truncated: bool,
+) -> Result<DecodeTokensOutcome> {
     let mut earliest_reference = i32::MAX;
     let mut cur_pos = 0;
 
     loop {
+        // Snapshot the exact stream position BEFORE touching read_ahead or
+        // any decoder state, so on ShortRead we can revert to the clean
+        // token boundary.
+        let boundary = TokenBoundary::capture(bit_reader, reader);
+
         bit_reader.read_ahead(reader);
 
         if plain_text.len() > plain_text_limit {
             return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
         }
 
-        let lit_len: u32 = decoder.fetch_next_literal_code(bit_reader, reader)?.into();
-        if lit_len < 256 {
-            if plain_text.len() >= plain_text_limit {
-                return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
+        match decode_one_token(decoder, bit_reader, reader) {
+            Ok(DecodedToken::Literal(lit)) => {
+                if plain_text.len() >= plain_text_limit {
+                    return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
+                }
+                charge_effort(effort, 1)?;
+                plain_text.check_growth(1)?;
+                plain_text.push(lit);
+                tokens.push(DeflateToken::Literal(lit));
+                cur_pos += 1;
             }
-            charge_effort(effort, 1)?;
-            plain_text.check_growth(1)?;
-            plain_text.push(lit_len as u8);
-            tokens.push(DeflateToken::Literal(lit_len as u8));
-            cur_pos += 1;
-        } else if lit_len == 256 {
-            return Ok(());
-        } else {
-            let lcode: u32 = lit_len - deflate_constants::NONLEN_CODE_COUNT as u32;
-            if lcode >= deflate_constants::LEN_CODE_COUNT as u32 {
-                return err_exit_code(ExitCode::InvalidDeflate, "Invalid length code");
+            Ok(DecodedToken::EndOfBlock) => {
+                return Ok(DecodeTokensOutcome::Complete);
             }
-            let len: u32 = deflate_constants::MIN_MATCH
-                + u32::from(deflate_constants::LENGTH_BASE_TABLE[lcode as usize])
-                + bit_reader.get(
-                    deflate_constants::LENGTH_EXTRA_TABLE[lcode as usize].into(),
-                    reader,
-                )?;
+            Ok(DecodedToken::Reference { len, dist }) => {
+                if len as usize > plain_text_limit.saturating_sub(plain_text.len()) {
+                    return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
+                }
+                charge_effort(effort, u64::from(len) + 1)?;
+                plain_text.check_growth(len as usize)?;
+                plain_text.append_reference(dist, len)?;
+                tokens.push(DeflateToken::Reference(DeflateTokenReference::new(
+                    len, dist,
+                )));
 
-            // length of 258 can be encoded two ways: 284 with 5 one bits (non-standard) or as 285 with 0 extra bits (standard)
-            if len == 258 && lcode != deflate_constants::LEN_CODE_COUNT as u32 - 1 {
-                return err_exit_code(ExitCode::InvalidDeflate, "Non-standard 258 length code");
+                earliest_reference = std::cmp::min(earliest_reference, cur_pos - (dist as i32));
+                cur_pos += len as i32;
             }
-
-            let dcode = u32::from(decoder.fetch_next_distance_char(bit_reader, reader)?);
-            if dcode >= deflate_constants::DIST_CODE_COUNT as u32 {
-                return err_exit_code(ExitCode::InvalidDeflate, "Invalid distance code");
+            Err(e) if allow_truncated && e.exit_code() == ExitCode::ShortRead => {
+                boundary.restore(bit_reader, reader);
+                let info = snapshot_truncation(bit_reader, reader);
+                return Ok(DecodeTokensOutcome::Truncated(info));
             }
-
-            let dist = 1
-                + u32::from(deflate_constants::DIST_BASE_TABLE[dcode as usize])
-                + bit_reader.get(
-                    deflate_constants::DIST_EXTRA_TABLE[dcode as usize].into(),
-                    reader,
-                )?;
-
-            if len as usize > plain_text_limit.saturating_sub(plain_text.len()) {
-                return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
-            }
-            charge_effort(effort, u64::from(len) + 1)?;
-            plain_text.check_growth(len as usize)?;
-            plain_text.append_reference(dist, len)?;
-            tokens.push(DeflateToken::Reference(DeflateTokenReference::new(
-                len, dist,
-            )));
-
-            earliest_reference = std::cmp::min(earliest_reference, cur_pos - (dist as i32));
-            cur_pos += len as i32;
+            Err(e) => return Err(e),
         }
     }
+}
+
+enum DecodedToken {
+    Literal(u8),
+    EndOfBlock,
+    Reference { len: u32, dist: u32 },
+}
+
+fn decode_one_token(
+    decoder: &HuffmanReader,
+    bit_reader: &mut BitReader,
+    reader: &mut Cursor<&[u8]>,
+) -> Result<DecodedToken> {
+    let lit_len: u32 = decoder.fetch_next_literal_code(bit_reader, reader)?.into();
+    if lit_len < 256 {
+        return Ok(DecodedToken::Literal(lit_len as u8));
+    }
+    if lit_len == 256 {
+        return Ok(DecodedToken::EndOfBlock);
+    }
+
+    let lcode: u32 = lit_len - deflate_constants::NONLEN_CODE_COUNT as u32;
+    if lcode >= deflate_constants::LEN_CODE_COUNT as u32 {
+        return err_exit_code(ExitCode::InvalidDeflate, "Invalid length code");
+    }
+    let len: u32 = deflate_constants::MIN_MATCH
+        + u32::from(deflate_constants::LENGTH_BASE_TABLE[lcode as usize])
+        + bit_reader.get(
+            deflate_constants::LENGTH_EXTRA_TABLE[lcode as usize].into(),
+            reader,
+        )?;
+
+    // length of 258 can be encoded two ways: 284 with 5 one bits
+    // (non-standard) or as 285 with 0 extra bits (standard).
+    if len == 258 && lcode != deflate_constants::LEN_CODE_COUNT as u32 - 1 {
+        return err_exit_code(ExitCode::InvalidDeflate, "Non-standard 258 length code");
+    }
+
+    let dcode = u32::from(decoder.fetch_next_distance_char(bit_reader, reader)?);
+    if dcode >= deflate_constants::DIST_CODE_COUNT as u32 {
+        return err_exit_code(ExitCode::InvalidDeflate, "Invalid distance code");
+    }
+
+    let dist = 1
+        + u32::from(deflate_constants::DIST_BASE_TABLE[dcode as usize])
+        + bit_reader.get(
+            deflate_constants::DIST_EXTRA_TABLE[dcode as usize].into(),
+            reader,
+        )?;
+
+    Ok(DecodedToken::Reference { len, dist })
 }
 
 /// represents the complete deflate stream

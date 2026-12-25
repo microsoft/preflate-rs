@@ -348,6 +348,7 @@ impl TokenPredictor {
                 return Ok(DeflateTokenBlock {
                     block_type: DeflateTokenBlockType::Stored { uncompressed },
                     last,
+                    truncated: None,
                 });
             }
             BT_STATICHUFF | BT_DYNAMICHUFF => {
@@ -472,6 +473,7 @@ impl TokenPredictor {
 
         let b = DeflateTokenBlock {
             last,
+            truncated: None,
             block_type: DeflateTokenBlockType::Huffman {
                 tokens,
                 huffman_type,

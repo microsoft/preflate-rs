@@ -41,6 +41,12 @@ pub(crate) const RECONSTRUCTION_DATA_VERSION: u8 = 0x81;
 struct ReconstructionData {
     pub parameters: TokenPredictorParameters,
     pub corrections: Vec<u8>,
+    /// Set when the original stream ended before DEFLATE's end-of-block
+    /// marker and BFINAL=1 were seen (RFC-1951 violation, but common in
+    /// older PDF DEFLATE producers). Only ever attached to the last block
+    /// of the stream; the reconstructor re-applies it to that block so
+    /// `DeflateWriter` reproduces the original tail byte-for-byte.
+    pub final_truncation: Option<crate::deflate::deflate_token::TruncationInfo>,
 }
 
 impl ReconstructionData {
@@ -153,7 +159,10 @@ impl PreflateStreamProcessor {
     pub fn new(config: &PreflateConfig) -> Self {
         Self {
             predictor: None,
-            parser: DeflateParser::new(config.plain_text_limit),
+            parser: DeflateParser::with_truncation(
+                config.plain_text_limit,
+                config.allow_truncated_stream,
+            ),
             max_chain_length: config.max_chain_length,
             correction_limit: config.correction_limit,
             remaining_effort: config.compression_effort_limit,
@@ -294,9 +303,15 @@ impl PreflateStreamProcessor {
                 ));
             }
 
+            let final_truncation = contents
+                .blocks
+                .last()
+                .and_then(|b| b.truncated.clone());
+
             let reconstruction_data = ReconstructionData {
                 parameters: params,
                 corrections: cabac_encoded,
+                final_truncation,
             }
             .write();
             if reconstruction_data.len() > self.correction_limit {
@@ -422,9 +437,14 @@ impl RecreateStreamProcessor {
 
             predictor.add_missing_previous_hash(&input);
 
-            let blocks =
-                recreate_blocks(predictor, &mut cabac_decoder, &mut self.writer, &mut input)
-                    .context()?;
+            let blocks = recreate_blocks(
+                predictor,
+                &mut cabac_decoder,
+                &mut self.writer,
+                &mut input,
+                None,
+            )
+            .context()?;
 
             self.plain_text.shrink_to_dictionary();
 
@@ -456,6 +476,7 @@ impl RecreateStreamProcessor {
                 &mut cabac_decoder,
                 &mut self.writer,
                 &mut input,
+                r.final_truncation,
             )
             .context()?;
 
@@ -535,7 +556,8 @@ fn decode_mispredictions(
     let mut deflate_writer: DeflateWriter = DeflateWriter::new();
     let mut predictor = TokenPredictor::new(&params);
 
-    let output_blocks = recreate_blocks(&mut predictor, decoder, &mut deflate_writer, input)?;
+    let output_blocks =
+        recreate_blocks(&mut predictor, decoder, &mut deflate_writer, input, None)?;
 
     deflate_writer.flush();
 
@@ -547,6 +569,7 @@ fn recreate_blocks<D: PredictionDecoder>(
     decoder: &mut D,
     deflate_writer: &mut DeflateWriter,
     input: &mut PreflateInput,
+    mut final_truncation: Option<crate::deflate::deflate_token::TruncationInfo>,
 ) -> Result<Vec<DeflateTokenBlock>> {
     let mut output_blocks = Vec::new();
     loop {
@@ -556,15 +579,24 @@ fn recreate_blocks<D: PredictionDecoder>(
                 "Block count exceeds per-chunk limit",
             ));
         }
-        let block = token_predictor.recreate_block(decoder, input)?;
-
-        deflate_writer.encode_block(&block)?;
-
-        output_blocks.push(block);
+        let mut block = token_predictor.recreate_block(decoder, input)?;
 
         // end of stream normally is the last block
         let last =
             decoder.decode_correction_bool(CodecCorrection::EndOfChunk, input.remaining() == 0)?;
+
+        if last {
+            // The writer needs to see `truncated: Some(_)` BEFORE encode so
+            // it skips the EOB symbol / BFINAL padding and emits the saved
+            // tail bits verbatim.
+            if let Some(info) = final_truncation.take() {
+                block.truncated = Some(info);
+            }
+        }
+
+        deflate_writer.encode_block(&block)?;
+
+        output_blocks.push(block);
 
         if last {
             if input.remaining() != 0 {
@@ -607,6 +639,7 @@ fn decompress_deflate_stream_assert(
     let reconstruction_data = ReconstructionData {
         parameters: params,
         corrections: cabac_encoded,
+        final_truncation: None,
     }
     .write();
 
@@ -1343,6 +1376,7 @@ mod tests {
         let data = ReconstructionData {
             parameters: empty_stream_parameters(),
             corrections: vec![0; 1024],
+            final_truncation: None,
         }
         .write();
         assert!(data.len() < 1024);
@@ -1376,6 +1410,7 @@ mod tests {
             let corrections = ReconstructionData {
                 parameters,
                 corrections: Vec::new(),
+                final_truncation: None,
             }
             .write();
             let error = recreate_whole_deflate_stream(&[], &corrections).unwrap_err();
@@ -1420,6 +1455,7 @@ mod tests {
         let data = ReconstructionData {
             parameters,
             corrections,
+            final_truncation: None,
         }
         .write();
         let error = recreate_whole_deflate_stream(b"unused", &data).unwrap_err();
@@ -1444,6 +1480,7 @@ mod tests {
         ReconstructionData {
             parameters,
             corrections,
+            final_truncation: None,
         }
         .write()
     }
@@ -1522,6 +1559,7 @@ mod tests {
                 &ReconstructionData {
                     parameters,
                     corrections,
+                    final_truncation: None,
                 }
                 .write(),
             )
@@ -1549,6 +1587,7 @@ mod tests {
             let encoded = ReconstructionData {
                 parameters: data.parameters,
                 corrections,
+                final_truncation: None,
             }
             .write();
             catch_unwind(AssertUnwindSafe(|| {

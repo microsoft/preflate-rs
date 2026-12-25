@@ -74,6 +74,18 @@ pub struct PreflateConfig {
     /// This will slow down processing is isn't necessary if you are already doing end-to-end
     /// verification of the data.
     pub verify_compression: bool,
+
+    /// Accept DEFLATE streams whose final block omits the end-of-block
+    /// symbol (code 256) and/or BFINAL=1 — a spec violation that is
+    /// nevertheless common in older PDF producers (Fonet, Ghostscript
+    /// ≤ 9.06, PDFlib PLOP 2.x, ESP Ghostscript, Antenna House ≤ 7)
+    /// which rely on the container `/Length` dict entry to terminate
+    /// the stream. When true, the parser stops cleanly when the
+    /// bitstream is exhausted mid-block, records the tail state on
+    /// the final `DeflateTokenBlock` as `truncated: Some(…)`, and
+    /// the writer reproduces exactly the original byte-identical
+    /// output. Default false preserves strict RFC-1951 behavior.
+    pub allow_truncated_stream: bool,
 }
 
 impl Default for PreflateConfig {
@@ -84,6 +96,7 @@ impl Default for PreflateConfig {
             plain_text_limit: 128 * 1024 * 1024,
             correction_limit: 128 * 1024 * 1024,
             verify_compression: true,
+            allow_truncated_stream: false,
         }
     }
 }

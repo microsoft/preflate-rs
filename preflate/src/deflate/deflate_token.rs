@@ -4,6 +4,8 @@
  *  This software incorporates material from third parties. See NOTICE.txt for details.
  *--------------------------------------------------------------------------------------------*/
 
+use bitcode::{Decode, Encode};
+
 use crate::deflate::huffman_encoding::HuffmanOriginalEncoding;
 
 use super::deflate_constants::{
@@ -121,6 +123,36 @@ pub struct DeflateTokenBlock {
     pub block_type: DeflateTokenBlockType,
 
     pub last: bool,
+
+    /// When Some, this block was the final block of a stream that
+    /// ended before DEFLATE's end-of-block (code 256) and BFINAL=1
+    /// were seen (RFC-1951 spec violation; common from older PDF
+    /// producers like Fonet / Ghostscript ≤ 9.06 / PDFlib PLOP that
+    /// rely on the container `/Length` to terminate the stream).
+    /// On encode we skip the EOB symbol and emit the recorded
+    /// `trailing_bits` of value `trailing_value` as the final-byte
+    /// padding so the output matches the original byte-for-byte.
+    pub truncated: Option<TruncationInfo>,
+}
+
+/// Captures the tail state of a truncated stream so
+/// [`DeflateWriter`] can reproduce the original bytes exactly.
+///
+/// Layout of the tail (from the token-boundary we reverted to, towards
+/// end of input):
+///   `trailing_bits` leftover bits of a partially-consumed byte,
+///   then every whole byte in `trailing_bytes` verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+pub struct TruncationInfo {
+    /// Number of unused bits (0-7) left in the partial byte we had
+    /// already started consuming at the point of truncation.
+    pub trailing_bits: u8,
+    /// Low-order `trailing_bits` bits of this field hold those leftover
+    /// bits (in the same high-bit-first ordering the bit reader uses).
+    pub trailing_value: u8,
+    /// Whole bytes that remained in the input after the partial byte.
+    /// Emitted verbatim after the trailing-bit padding.
+    pub trailing_bytes: Vec<u8>,
 }
 
 /// Used to track the frequence of tokens in the DEFLATE stream
