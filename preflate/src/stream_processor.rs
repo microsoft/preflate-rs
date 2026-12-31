@@ -1586,4 +1586,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn dynamic_block_without_rle_code_lengths_roundtrip() {
+        // Minimal valid RFC 1951 dynamic DEFLATE stream (42 bytes) decompressing to b"A":
+        // HLIT=257 (literals 'A'..='O' and EOB 256 have bit length 4, rest 0),
+        // HDIST=16 (all 16 distance codes have bit length 4),
+        // HCLEN=12 (code-length alphabet uses only symbols 0 and 4, no RLE codes 16..=18).
+        let compressed: [u8; 42] = [
+            0x05, 0x0f, 0x01, 0x04, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xc0, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0x3f, 0x3c,
+        ];
+        let (chunk, plain_text) =
+            preflate_whole_deflate_stream(&compressed, &PreflateConfig::default()).unwrap();
+        assert_eq!(plain_text.text(), b"A");
+        assert_eq!(chunk.compressed_size, compressed.len());
+        assert_eq!(
+            recreate_whole_deflate_stream(plain_text.text(), &chunk.corrections).unwrap(),
+            compressed,
+        );
+    }
 }

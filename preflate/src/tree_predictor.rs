@@ -744,4 +744,74 @@ mod tests {
             assert_eq!(error.exit_code(), ExitCode::InvalidPredictionData);
         }
     }
+
+    #[test]
+    fn short_code_length_tree_roundtrip() {
+        // Code-length trees without RLE symbols 16..=18 are trimmed by calc_bit_lengths to
+        // fewer than CODETREE_CODE_COUNT (19) entries; indexing via TREE_CODE_ORDER_TABLE
+        // must neither panic nor miss trailing symbols such as 1 (at index 17).
+        let mut lengths_len4 = vec![(TreeCodeType::Code, 0); 257];
+        for entry in lengths_len4.iter_mut().take(15) {
+            *entry = (TreeCodeType::Code, 4);
+        }
+        lengths_len4[256] = (TreeCodeType::Code, 4);
+        lengths_len4.extend_from_slice(&[(TreeCodeType::Code, 4); 16]);
+        let mut code_lengths_len4 = [0; CODETREE_CODE_COUNT];
+        code_lengths_len4[0] = 1;
+        code_lengths_len4[4] = 1;
+
+        let mut lengths_len9 = vec![(TreeCodeType::Code, 8); 255];
+        lengths_len9.push((TreeCodeType::Code, 9));
+        lengths_len9.push((TreeCodeType::Code, 9));
+        lengths_len9.push((TreeCodeType::Code, 1));
+        lengths_len9.push((TreeCodeType::Code, 1));
+        let mut code_lengths_len9 = [0; CODETREE_CODE_COUNT];
+        code_lengths_len9[8] = 1;
+        code_lengths_len9[9] = 2;
+        code_lengths_len9[1] = 2;
+
+        let cases = [
+            HuffmanOriginalEncoding {
+                lengths: lengths_len4,
+                code_lengths: code_lengths_len4,
+                num_literals: 257,
+                num_dist: 16,
+                num_code_lengths: 12,
+            },
+            HuffmanOriginalEncoding {
+                lengths: lengths_len9,
+                code_lengths: code_lengths_len9,
+                num_literals: 257,
+                num_dist: 2,
+                num_code_lengths: 18,
+            },
+        ];
+
+        let freq = TokenFrequency::default();
+        for tree in &cases {
+            for huffcalc in [HufftreeBitCalc::Zlib, HufftreeBitCalc::Miniz] {
+                let mut encoder = VerifyPredictionEncoder::default();
+                predict_tree_for_block(tree, &freq, &mut encoder, huffcalc).unwrap();
+                let recreated = recreate_tree_for_block(
+                    &freq,
+                    &mut VerifyPredictionDecoder::new(encoder.actions()),
+                    huffcalc,
+                )
+                .unwrap();
+                assert_eq!(*tree, recreated);
+            }
+        }
+
+        assert_eq!(calc_tc_lengths_without_trailing_zeros(&[1]), 4);
+        assert_eq!(calc_tc_lengths_without_trailing_zeros(&[1, 1]), 18);
+        assert_eq!(calc_tc_lengths_without_trailing_zeros(&[1, 0, 0, 0, 1]), 12);
+        assert_eq!(
+            calc_tc_lengths_without_trailing_zeros(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 1]),
+            7,
+        );
+        let mut len17 = [0u8; 17];
+        len17[1] = 1;
+        len17[16] = 1;
+        assert_eq!(calc_tc_lengths_without_trailing_zeros(&len17), 18);
+    }
 }
