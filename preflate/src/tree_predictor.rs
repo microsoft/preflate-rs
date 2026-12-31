@@ -74,6 +74,10 @@ pub fn predict_tree_for_block<D: PredictionEncoder>(
 
     let mut tc_code_tree = calc_bit_lengths(huffcalc, &codetree_freq, 7);
 
+    // resize so that when we walk through in TREE_CODE_ORDER_TABLE order, we
+    // don't go out of range.
+    tc_code_tree.resize(CODETREE_CODE_COUNT, 0);
+
     let tc_code_tree_len = calc_tc_lengths_without_trailing_zeros(&tc_code_tree);
 
     encoder.encode_correction_diff(
@@ -81,10 +85,6 @@ pub fn predict_tree_for_block<D: PredictionEncoder>(
         huffman_encoding.num_code_lengths as u32,
         tc_code_tree_len as u32,
     );
-
-    // resize so that when we walk through in TREE_CODE_ORDER_TABLE order, we
-    // don't go out of range.
-    tc_code_tree.resize(CODETREE_CODE_COUNT, 0);
 
     for i in 0..huffman_encoding.num_code_lengths {
         let predicted_bl = tc_code_tree[TREE_CODE_ORDER_TABLE[i]];
@@ -143,6 +143,10 @@ pub fn recreate_tree_for_block<D: PredictionDecoder>(
 
     let mut tc_code_tree = calc_bit_lengths(huffcalc, &bl_freqs, 7);
 
+    // resize so that when we walk through in TREE_CODE_ORDER_TABLE order, we
+    // don't go out of range.
+    tc_code_tree.resize(CODETREE_CODE_COUNT, 0);
+
     let mut tc_code_tree_len = calc_tc_lengths_without_trailing_zeros(&tc_code_tree);
 
     tc_code_tree_len = decode_tree_correction(
@@ -153,10 +157,6 @@ pub fn recreate_tree_for_block<D: PredictionDecoder>(
     )? as usize;
 
     result.num_code_lengths = tc_code_tree_len;
-
-    // resize so that when we walk through in TREE_CODE_ORDER_TABLE order, we
-    // don't go out of range.
-    tc_code_tree.resize(CODETREE_CODE_COUNT, 0);
 
     for i in 0..tc_code_tree_len {
         result.code_lengths[TREE_CODE_ORDER_TABLE[i]] = decode_tree_correction(
@@ -190,9 +190,15 @@ fn decode_tree_correction<D: PredictionDecoder>(
 /// order to optimize the chance of removing trailing zeros, we need to calculate
 /// the effective encoding size of the length codes
 fn calc_tc_lengths_without_trailing_zeros(bit_lengths: &[u8]) -> usize {
-    let mut len = bit_lengths.len();
+    let mut len = CODETREE_CODE_COUNT;
     // remove trailing zeros
-    while len > 4 && bit_lengths[TREE_CODE_ORDER_TABLE[len - 1]] == 0 {
+    while len > 4
+        && bit_lengths
+            .get(TREE_CODE_ORDER_TABLE[len - 1])
+            .copied()
+            .unwrap_or(0)
+            == 0
+    {
         len -= 1;
     }
 
